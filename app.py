@@ -479,6 +479,14 @@ def market_summary_route():
             forbidden = require_market_link(connection, user, market_id)
             if forbidden is not None:
                 return forbidden
+            market = connection.execute(
+                "SELECT is_verified, is_active FROM markets WHERE id = %s",
+                (market_id,),
+            ).fetchone()
+            if market is None:
+                return jsonify(error="Mercado não encontrado."), 404
+            if not market["is_active"] or not market["is_verified"]:
+                return jsonify(error="Seu mercado ainda está aguardando aprovação ou está inativo. Acesso ao painel restrito a mercados aprovados e ativos."), 403
             data = market_summary(connection, market_id)
         return jsonify(dict(data))
     except RuntimeError as error:
@@ -517,6 +525,14 @@ def market_offers_route():
             forbidden = require_market_link(connection, user, market_id)
             if forbidden is not None:
                 return forbidden
+            market = connection.execute(
+                "SELECT is_verified, is_active FROM markets WHERE id = %s",
+                (market_id,),
+            ).fetchone()
+            if market is None:
+                return jsonify(error="Mercado não encontrado."), 404
+            if not market["is_active"] or not market["is_verified"]:
+                return jsonify(error="Seu mercado ainda está aguardando aprovação ou está inativo. Acesso ao painel restrito a mercados aprovados e ativos."), 403
             data = market_offers(
                 connection,
                 market_id,
@@ -552,6 +568,14 @@ def market_orders_route():
             forbidden = require_market_link(connection, user, market_id)
             if forbidden is not None:
                 return forbidden
+            market = connection.execute(
+                "SELECT is_verified, is_active FROM markets WHERE id = %s",
+                (market_id,),
+            ).fetchone()
+            if market is None:
+                return jsonify(error="Mercado não encontrado."), 404
+            if not market["is_active"] or not market["is_verified"]:
+                return jsonify(error="Seu mercado ainda está aguardando aprovação ou está inativo. Acesso ao painel restrito a mercados aprovados e ativos."), 403
             rows = market_orders(connection, market_id)
         return jsonify([dict(row) for row in rows])
     except RuntimeError as error:
@@ -805,6 +829,14 @@ def validate_pickup_route():
             forbidden = require_market_link(connection, user, market_id)
             if forbidden is not None:
                 return forbidden
+            market = connection.execute(
+                "SELECT is_verified, is_active FROM markets WHERE id = %s",
+                (market_id,),
+            ).fetchone()
+            if market is None:
+                return jsonify(error="Mercado não encontrado."), 404
+            if not market["is_active"] or not market["is_verified"]:
+                return jsonify(error="Seu mercado ainda está aguardando aprovação ou está inativo. Acesso ao painel restrito a mercados aprovados e ativos."), 403
             with connection.transaction():
                 row = validate_pickup_code(connection, market_id, normalized_code)
                 if row is None:
