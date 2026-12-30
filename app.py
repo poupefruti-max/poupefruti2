@@ -70,7 +70,7 @@ CORS(
         "http://127.0.0.1:5173",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
-        "http://poupefruti.vercel.app",     
+        "https://poupefruti.vercel.app",     
         "null",  # Páginas abertas diretamente como arquivo local.
     ]}},
 )
