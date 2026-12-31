@@ -1374,8 +1374,10 @@ def list_offers():
     if category is not None and category not in VALID_CATEGORIES:
         return jsonify(error="Categoria inválida. Use fruits, vegetables ou mixed."), 400
 
-    query = OFFER_SELECT + " WHERE o.status = %s AND o.quantity_available > 0 AND m.is_active = TRUE AND m.is_verified = TRUE"
-    params = ["active"]
+    # Não exibe ofertas cuja janela de retirada já encerrou (horário de São Paulo).
+    now_sp = datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
+    query = OFFER_SELECT + " WHERE o.status = %s AND o.quantity_available > 0 AND m.is_active = TRUE AND m.is_verified = TRUE AND o.pickup_ends_at > %s"
+    params = ["active", now_sp]
     if category:
         query += " AND o.category = %s"
         params.append(category)
