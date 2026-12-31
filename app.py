@@ -110,9 +110,16 @@ OFFER_SELECT = """
         m.is_verified AS market_is_verified,
         m.is_active AS market_is_active,
         m.latitude AS market_latitude,
-        m.longitude AS market_longitude
+        m.longitude AS market_longitude,
+        mr.avg_rating AS market_avg_rating,
+        COALESCE(mr.review_count, 0) AS market_review_count
     FROM offers AS o
     JOIN markets AS m ON m.id = o.market_id
+    LEFT JOIN (
+        SELECT market_id, AVG(rating)::numeric(10, 2) AS avg_rating, COUNT(*) AS review_count
+        FROM market_reviews
+        GROUP BY market_id
+    ) AS mr ON mr.market_id = m.id
 """
 
 
@@ -228,7 +235,26 @@ def order_to_json(row):
             "image_url": row["market_image_url"],
             "is_verified": row["market_is_verified"],
         },
+        "review": {
+            "id": row["review_id"],
+            "rating": row["review_rating"],
+            "comment": row["review_comment"],
+            "created_at": row["review_created_at"],
+        } if row["review_id"] is not None else None,
     }
+    return payload
+
+
+def review_to_json(row, *, with_order=False):
+    payload = {
+        "id": row["id"],
+        "rating": row["rating"],
+        "comment": row["comment"],
+        "created_at": row["created_at"],
+    }
+    if with_order:
+        payload["order_id"] = row["order_id"]
+        payload["market_id"] = row["market_id"]
     return payload
 
 
@@ -302,10 +328,15 @@ ORDER_SELECT = """
         m.state AS market_state,
         m.phone AS market_phone,
         m.image_url AS market_image_url,
-        m.is_verified AS market_is_verified
+        m.is_verified AS market_is_verified,
+        rv.id AS review_id,
+        rv.rating AS review_rating,
+        rv.comment AS review_comment,
+        rv.created_at AS review_created_at
     FROM orders AS ord
     JOIN offers AS o ON o.id = ord.offer_id
     JOIN markets AS m ON m.id = o.market_id
+    LEFT JOIN market_reviews AS rv ON rv.order_id = ord.id
 """
 
 
@@ -1196,6 +1227,121 @@ def cancel_order(order_id):
         return jsonify(error="Não foi possível cancelar o pedido agora."), 500
 
 
+@app.post("/api/orders/<int:order_id>/review")
+def create_order_review(order_id):
+    try:
+        buyer = authenticated_buyer()
+        if buyer is None:
+            return jsonify(error="Entre na sua conta para avaliar o pedido."), 401
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(error="Envie um JSON com a nota da avaliação."), 400
+        rating = data.get("rating")
+        if isinstance(rating, bool) or not isinstance(rating, int) or not 1 <= rating <= 5:
+            return jsonify(error="A nota deve ser um número inteiro de 1 a 5."), 400
+        comment = data.get("comment")
+        if comment is not None and not isinstance(comment, str):
+            return jsonify(error="O comentário deve ser um texto."), 400
+        comment = (comment or "").strip() or None
+        if comment is not None and len(comment) > 280:
+            return jsonify(error="O comentário deve ter no máximo 280 caracteres."), 400
+
+        with get_connection() as connection:
+            with connection.transaction():
+                order = connection.execute(
+                    """
+                    SELECT ord.id, ord.user_id, ord.status, o.market_id
+                    FROM orders AS ord
+                    JOIN offers AS o ON o.id = ord.offer_id
+                    WHERE ord.id = %s
+                    FOR UPDATE OF ord
+                    """,
+                    (order_id,),
+                ).fetchone()
+                if order is None:
+                    return jsonify(error="Pedido não encontrado."), 404
+                if order["user_id"] != buyer["id"]:
+                    return jsonify(error="Você não pode avaliar este pedido."), 403
+                if order["status"] != "picked_up":
+                    return jsonify(error="Só é possível avaliar pedidos já retirados."), 409
+
+                existing = connection.execute(
+                    "SELECT id FROM market_reviews WHERE order_id = %s",
+                    (order_id,),
+                ).fetchone()
+                if existing is not None:
+                    return jsonify(error="Este pedido já foi avaliado."), 409
+
+                created_at = datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
+                try:
+                    # Savepoint para converter avaliação concorrente em 409 sem abortar a transação.
+                    with connection.transaction():
+                        row = connection.execute(
+                            """
+                            INSERT INTO market_reviews
+                                (order_id, market_id, user_id, rating, comment, created_at)
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            RETURNING id, order_id, market_id, user_id, rating, comment, created_at
+                            """,
+                            (order_id, order["market_id"], buyer["id"], rating, comment, created_at),
+                        ).fetchone()
+                except psycopg.errors.UniqueViolation:
+                    return jsonify(error="Este pedido já foi avaliado."), 409
+
+        return jsonify(review_to_json(row, with_order=True)), 201
+    except RuntimeError as error:
+        app.logger.error("Configuração de avaliações ausente: %s", error)
+        return jsonify(error="A avaliação não está configurada no servidor."), 503
+    except psycopg.Error:
+        app.logger.exception("Falha ao avaliar o pedido %s.", order_id)
+        return jsonify(error="Não foi possível enviar sua avaliação agora. Tente novamente."), 500
+
+
+@app.get("/api/markets/<int:market_id>/reviews")
+def list_market_reviews(market_id):
+    try:
+        with get_connection() as connection:
+            market = connection.execute(
+                "SELECT id FROM markets WHERE id = %s",
+                (market_id,),
+            ).fetchone()
+            if market is None:
+                return jsonify(error="Mercado não encontrado."), 404
+            summary = connection.execute(
+                """
+                SELECT AVG(rating)::numeric(10, 2) AS avg_rating, COUNT(*) AS review_count
+                FROM market_reviews
+                WHERE market_id = %s
+                """,
+                (market_id,),
+            ).fetchone()
+            rows = connection.execute(
+                """
+                SELECT id, rating, comment, created_at
+                FROM market_reviews
+                WHERE market_id = %s
+                ORDER BY created_at DESC, id DESC
+                LIMIT 20
+                """,
+                (market_id,),
+            ).fetchall()
+        count = int(summary["review_count"] or 0)
+        average = round(float(summary["avg_rating"]), 2) if summary["avg_rating"] is not None else None
+        return jsonify(
+            market_id=market_id,
+            avg_rating=average,
+            review_count=count,
+            reviews=[review_to_json(row) for row in rows],
+        )
+    except RuntimeError as error:
+        app.logger.error("Configuração de avaliações ausente: %s", error)
+        return jsonify(error="As avaliações não estão configuradas no servidor."), 503
+    except psycopg.Error:
+        app.logger.exception("Falha ao consultar avaliações do mercado %s.", market_id)
+        return jsonify(error="Não foi possível carregar as avaliações agora."), 500
+
+
 def offer_to_json(row):
     """Agrupa as colunas de mercado em um objeto aninhado."""
     offer = {key: value for key, value in row.items() if not key.startswith("market_")}
@@ -1211,6 +1357,8 @@ def offer_to_json(row):
         "is_verified": row["market_is_verified"],
         "latitude": row["market_latitude"],
         "longitude": row["market_longitude"],
+        "avg_rating": round(float(row["market_avg_rating"]), 2) if row["market_avg_rating"] is not None else None,
+        "review_count": int(row["market_review_count"] or 0),
     }
     return offer
 
