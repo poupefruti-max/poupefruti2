@@ -203,13 +203,38 @@ def link_market_user(connection, market_id, user_id):
     ).fetchone()
 
 
+# Campos permitidos para atualização de sacolão via PATCH.
+# Quaisquer outros campos (ex.: market_id, status, id) são ignorados,
+# impedindo injeção de SQL por nome de coluna e alterações não autorizadas.
+ALLOWED_UPDATE_FIELDS = {
+    "title",
+    "category",
+    "description",
+    "contents_summary",
+    "weight_kg",
+    "price",
+    "original_price",
+    "quantity_total",
+    "quantity_available",
+    "image_url",
+    "pickup_starts_at",
+    "pickup_ends_at",
+}
+
+
 def validate_offer_update(data):
-    """Valida campos opcionais de atualização de sacolão (PATCH)."""
+    """Valida campos opcionais de atualização de sacolão (PATCH).
+
+    Retorna um dicionário contendo somente os campos permitidos, já validados.
+    Campos desconhecidos (market_id, status, id, etc.) são ignorados.
+    Levanta ValueError se não sobrar nenhum campo válido.
+    """
     if not isinstance(data, dict):
         raise ValueError("Envie os dados do sacolão em JSON.")
 
-    def decimal_field(name):
-        value = data.get(name)
+    fields = {}
+
+    def decimal_field(name, value):
         if value is None or value == "":
             return None
         try:
@@ -220,32 +245,79 @@ def validate_offer_update(data):
             raise ValueError(f"{name} deve ser maior que zero.")
         return number
 
-    if "price" in data:
-        data["price"] = decimal_field("price")
-    if "original_price" in data:
-        data["original_price"] = decimal_field("original_price")
-    if "price" in data and "original_price" in data:
-        if data["original_price"] < data["price"]:
-            raise ValueError("O preço original deve ser maior ou igual ao preço.")
-    if "quantity_available" in data:
-        q = data.get("quantity_available")
-        if isinstance(q, bool) or not isinstance(q, int) or q < 0:
-            raise ValueError("A quantidade disponível não pode ser negativa.")
-    if "category" in data:
-        if not isinstance(data["category"], str) or data["category"] not in CATEGORIES:
-            raise ValueError("Categoria inválida.")
     if "title" in data:
-        if not isinstance(data["title"], str) or not data["title"].strip():
+        title = data["title"]
+        if not isinstance(title, str) or not title.strip():
             raise ValueError("Informe o título do sacolão.")
-        data["title"] = data["title"].strip()
-    for name in ("description", "contents_summary", "image_url"):
-        if name in data and data.get(name) is not None and not isinstance(data[name], str):
-            raise ValueError(f"Valor inválido para {name}.")
-    return data
+        fields["title"] = title.strip()
+
+    if "category" in data:
+        category = data["category"]
+        if not isinstance(category, str) or category not in CATEGORIES:
+            raise ValueError("Categoria inválida.")
+        fields["category"] = category
+
+    if "description" in data:
+        description = data["description"]
+        if description is not None and not isinstance(description, str):
+            raise ValueError("Valor inválido para description.")
+        fields["description"] = description
+
+    if "contents_summary" in data:
+        contents_summary = data["contents_summary"]
+        if contents_summary is not None and not isinstance(contents_summary, str):
+            raise ValueError("Valor inválido para contents_summary.")
+        fields["contents_summary"] = contents_summary
+
+    if "weight_kg" in data:
+        fields["weight_kg"] = decimal_field("weight_kg", data["weight_kg"])
+
+    if "price" in data:
+        fields["price"] = decimal_field("price", data["price"])
+
+    if "original_price" in data:
+        fields["original_price"] = decimal_field("original_price", data["original_price"])
+
+    if "price" in fields and "original_price" in fields:
+        if fields["original_price"] < fields["price"]:
+            raise ValueError("O preço original deve ser maior ou igual ao preço.")
+
+    if "quantity_total" in data:
+        quantity_total = data["quantity_total"]
+        if isinstance(quantity_total, bool) or not isinstance(quantity_total, int) or quantity_total < 1:
+            raise ValueError("A quantidade total deve ser um inteiro maior que zero.")
+        fields["quantity_total"] = quantity_total
+
+    if "quantity_available" in data:
+        quantity_available = data["quantity_available"]
+        if isinstance(quantity_available, bool) or not isinstance(quantity_available, int) or quantity_available < 0:
+            raise ValueError("A quantidade disponível não pode ser negativa.")
+        fields["quantity_available"] = quantity_available
+
+    if "image_url" in data:
+        image_url = data["image_url"]
+        if image_url is not None and not isinstance(image_url, str):
+            raise ValueError("Valor inválido para image_url.")
+        fields["image_url"] = image_url
+
+    if "pickup_starts_at" in data:
+        fields["pickup_starts_at"] = data["pickup_starts_at"]
+
+    if "pickup_ends_at" in data:
+        fields["pickup_ends_at"] = data["pickup_ends_at"]
+
+    if not fields:
+        raise ValueError("Nenhum campo válido para atualização.")
+
+    return fields
 
 
 def update_market_offer(connection, offer_id, market_id, fields):
-    """Atualiza campos de uma oferta, apenas se pertencer ao mercado."""
+    """Atualiza campos de uma oferta, apenas se pertencer ao mercado.
+
+    Apenas os campos em ALLOWED_UPDATE_FIELDS são aceitos; qualquer outra chave
+    é ignorada antes de montar o SQL, impedindo injeção por nome de coluna.
+    """
     exists = connection.execute(
         """
         SELECT id FROM offers WHERE id = %s AND market_id = %s
@@ -258,6 +330,8 @@ def update_market_offer(connection, offer_id, market_id, fields):
     set_parts = []
     params = []
     for key, value in fields.items():
+        if key not in ALLOWED_UPDATE_FIELDS:
+            continue
         set_parts.append(f"{key} = %s")
         params.append(value)
     set_parts.append("updated_at = CURRENT_TIMESTAMP")
