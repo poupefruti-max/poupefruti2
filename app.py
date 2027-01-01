@@ -3,6 +3,7 @@
 import os
 import re
 import hashlib
+import hmac
 import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -63,16 +64,20 @@ app.json = PoupeFrutiJSONProvider(app)
 # Abrange Live Server e servidores locais comuns de desenvolvimento.
 CORS(
     app,
-    resources={r"/api/*": {"origins": [
-        "http://localhost:5500",
-        "http://127.0.0.1:5500",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "https://poupefruti.vercel.app",     
-        "null",  # Páginas abertas diretamente como arquivo local.
-    ]}},
+    resources={r"/api/*": {
+        "origins": [
+            "http://localhost:5500",
+            "http://127.0.0.1:5500",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "https://poupefruti.vercel.app",
+            "null",  # Páginas abertas diretamente como arquivo local.
+        ],
+        "allow_headers": ["Content-Type", "X-Admin-Key"],
+        "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    }},
 )
 
 VALID_CATEGORIES = {"fruits", "vegetables", "mixed"}
@@ -80,6 +85,24 @@ EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 TOKEN_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 AUTH_ERROR = "E-mail ou senha incorretos"
 PICKUP_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+# Chave de administrador para aprovação de mercados. Obrigatória no ambiente.
+ADMIN_KEY = os.environ.get("ADMIN_KEY")
+
+
+def require_admin_key():
+    """Valida a chave de admin via header X-Admin-Key.
+    Retorna None se OK, ou uma resposta Flask (jsonify, status) se falhar.
+    Nunca usa valor default hardcoded."""
+    if not ADMIN_KEY:
+        return jsonify(error="Admin key não configurada no servidor."), 503
+    provided = request.headers.get("X-Admin-Key", "")
+    if not provided:
+        return jsonify(error="Não autorizado."), 401
+    # Comparação em tempo constante para evitar ataques de timing.
+    if not hmac.compare_digest(provided, ADMIN_KEY):
+        return jsonify(error="Não autorizado."), 401
+    return None
 
 OFFER_SELECT = """
     SELECT
@@ -1340,6 +1363,88 @@ def list_market_reviews(market_id):
     except psycopg.Error:
         app.logger.exception("Falha ao consultar avaliações do mercado %s.", market_id)
         return jsonify(error="Não foi possível carregar as avaliações agora."), 500
+
+
+@app.get("/api/admin/markets")
+def admin_list_markets():
+    """Lista todos os mercados para aprovação (protegido por X-Admin-Key)."""
+    err = require_admin_key()
+    if err is not None:
+        return err
+    try:
+        with get_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT m.id, m.name, m.neighborhood, m.city, m.state,
+                       m.address, m.phone, m.created_at,
+                       m.is_verified, m.is_active,
+                       u.email AS owner_email
+                FROM markets AS m
+                LEFT JOIN market_users AS mu
+                    ON mu.market_id = m.id AND mu.role = 'owner' AND mu.is_active = TRUE
+                LEFT JOIN users AS u ON u.id = mu.user_id
+                ORDER BY m.is_verified DESC, m.is_active DESC,
+                         m.created_at DESC NULLS LAST, m.id DESC
+                """
+            ).fetchall()
+        return jsonify([dict(r) for r in rows])
+    except RuntimeError as error:
+        app.logger.error("Configuração do admin ausente: %s", error)
+        return jsonify(error="A administração não está configurada no servidor."), 503
+    except psycopg.Error:
+        app.logger.exception("Falha ao listar mercados para admin.")
+        return jsonify(error="Não foi possível carregar os mercados agora."), 500
+
+
+@app.post("/api/admin/markets/<int:market_id>/status")
+def admin_market_status(market_id):
+    """Aprova, desativa ou reativa um mercado (protegido por X-Admin-Key).
+
+    Body JSON: {"action": "approve" | "deactivate" | "reactivate"}
+    - approve / reactivate: is_verified = TRUE e is_active = TRUE
+    - deactivate:           is_active = FALSE (mantém is_verified)
+    """
+    err = require_admin_key()
+    if err is not None:
+        return err
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Envie um JSON com o campo action."), 400
+    action = data.get("action")
+    if action not in ("approve", "deactivate", "reactivate"):
+        return jsonify(
+            error="Ação inválida. Use approve, deactivate ou reactivate."
+        ), 400
+    try:
+        with get_connection() as connection:
+            with connection.transaction():
+                market = connection.execute(
+                    "SELECT id, is_verified, is_active FROM markets WHERE id = %s",
+                    (market_id,),
+                ).fetchone()
+                if market is None:
+                    return jsonify(error="Mercado não encontrado."), 404
+                if action in ("approve", "reactivate"):
+                    connection.execute(
+                        "UPDATE markets SET is_verified = TRUE, is_active = TRUE WHERE id = %s",
+                        (market_id,),
+                    )
+                else:  # deactivate
+                    connection.execute(
+                        "UPDATE markets SET is_active = FALSE WHERE id = %s",
+                        (market_id,),
+                    )
+        return jsonify(
+            message="Status do mercado atualizado com sucesso.",
+            market_id=market_id,
+            action=action,
+        ), 200
+    except RuntimeError as error:
+        app.logger.error("Configuração do admin ausente: %s", error)
+        return jsonify(error="A administração não está configurada no servidor."), 503
+    except psycopg.Error:
+        app.logger.exception("Falha ao atualizar status do mercado %s.", market_id)
+        return jsonify(error="Não foi possível atualizar o mercado agora."), 500
 
 
 def offer_to_json(row):
