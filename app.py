@@ -4,7 +4,12 @@ import os
 import re
 import hashlib
 import hmac
+import json
 import secrets
+import time
+import urllib.request
+import urllib.error
+import urllib.parse
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -79,6 +84,26 @@ CORS(
         "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     }},
 )
+
+# --- Geocode (Nominatim) cache e rate limiting ---
+GEOCODE_CACHE = {}  # chave: query string normalizada -> (timestamp, resultado)
+GEOCODE_CACHE_TTL = 60 * 60 * 24  # 24 horas
+_LAST_GEOCODE_REQUEST = 0.0  # timestamp da última requisição ao Nominatim
+GEOCODE_MIN_INTERVAL = 1.0  # no máximo 1 requisição por segundo
+
+
+def _geocode_rate_limited(url, user_agent):
+    """Faz requisição ao Nominatim respeitando 1 req/s em todo o serviço."""
+    global _LAST_GEOCODE_REQUEST
+    agora = time.monotonic()
+    espera = GEOCODE_MIN_INTERVAL - (agora - _LAST_GEOCODE_REQUEST)
+    if espera > 0:
+        time.sleep(espera)
+    _LAST_GEOCODE_REQUEST = time.monotonic()
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.read().decode("utf-8")
+
 
 VALID_CATEGORIES = {"fruits", "vegetables", "mixed"}
 EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
@@ -1482,6 +1507,67 @@ def offer_to_json(row):
         "review_count": int(row["market_review_count"] or 0),
     }
     return offer
+
+
+@app.get("/api/geocode")
+def geocode():
+    """Consulta o Nominatim por endereço e retorna até 5 opções com lat/lng."""
+    street = (request.args.get("street") or "").strip()
+    city = (request.args.get("city") or "").strip()
+    state = (request.args.get("state") or "").strip()
+    postalcode = (request.args.get("postalcode") or "").strip()
+
+    if not street and not city and not state and not postalcode:
+        return jsonify(error="Informe ao menos um campo de endereço para buscar."), 400
+
+    # Monta a query para o Nominatim. Tenta primeiro com CEP, depois sem.
+    tentativas = []
+    if street or city or state or postalcode:
+        tentativas.append({
+            "street": street,
+            "city": city,
+            "state": state,
+            "postalcode": postalcode,
+            "countrycodes": "br",
+        })
+    if street or city or state:
+        tentativas.append({
+            "street": street,
+            "city": city,
+            "state": state,
+            "countrycodes": "br",
+        })
+
+    resultados = []
+    erro_ultimo = None
+    for params in tentativas:
+        try:
+            query = urllib.parse.urlencode(params)
+            url = f"https://nominatim.openstreetmap.org/search?{query}&format=json&limit=5"
+            texto = _geocode_rate_limited(url, "PoupeFruti/1.0 (https://poupefruti.vercel.app)")
+            dados = json.loads(texto)
+            if isinstance(dados, list) and dados:
+                resultados = dados
+                break
+        except Exception as e:  # noqa: BLE001
+            erro_ultimo = str(e)
+            continue
+
+    if not resultados:
+        if erro_ultimo:
+            return jsonify(error="Não foi possível consultar o serviço de endereços. Tente novamente mais tarde."), 502
+        return jsonify(error="Não encontramos endereços para essa busca. Tente ajustar rua, bairro, cidade ou CEP."), 404
+
+    opcoes = []
+    for item in resultados[:5]:
+        opcoes.append({
+            "lat": float(item["lat"]),
+            "lng": float(item["lon"]),
+            "endereco": item.get("display_name", ""),
+            "tipo": item.get("type", ""),
+        })
+
+    return jsonify(opcoes=opcoes)
 
 
 @app.get("/health")
