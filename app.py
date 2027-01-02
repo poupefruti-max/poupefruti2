@@ -1534,7 +1534,7 @@ def geocode():
         "apiKey": GEOAPIFY_API_KEY,
         "limit": 5,
         "filter": "countrycode:br",
-        "lang": "pt-BR",
+        "lang": "pt",
     }
     query = urllib.parse.urlencode(params)
     url = f"https://api.geoapify.com/v1/geocode/search?{query}"
@@ -1542,7 +1542,21 @@ def geocode():
     try:
         texto = _geocode_rate_limited(url)
         dados = json.loads(texto)
+    except urllib.error.HTTPError as e:  # noqa: BLE001
+        corpo = ""
+        try:
+            corpo = e.read().decode("utf-8")
+        except Exception:
+            pass
+        app.logger.error(
+            "Falha no Geoapify: tipo=%s status=%s corpo=%s",
+            type(e).__name__,
+            getattr(e, "code", None),
+            corpo,
+        )
+        return jsonify(error="Não foi possível consultar o serviço de endereços. Tente novamente mais tarde."), 502
     except Exception as e:  # noqa: BLE001
+        app.logger.error("Falha no Geoapify: tipo=%s", type(e).__name__)
         return jsonify(error="Não foi possível consultar o serviço de endereços. Tente novamente mais tarde."), 502
 
     features = dados.get("features", []) if isinstance(dados, dict) else []
