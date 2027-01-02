@@ -75,7 +75,7 @@ CORS(
             "https://poupefruti.vercel.app",
             "null",  # Páginas abertas diretamente como arquivo local.
         ],
-        "allow_headers": ["Content-Type", "X-Admin-Key"],
+        "allow_headers": ["Content-Type", "X-Admin-Key", "Authorization"],
         "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     }},
 )
@@ -928,6 +928,20 @@ def _validate_market_fields(data):
         value = data.get(field)
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"Informe o {label}.")
+    latitude = data.get("latitude")
+    longitude = data.get("longitude")
+    if latitude is None or longitude is None:
+        raise ValueError("Informe a latitude e a longitude do mercado.")
+    try:
+        latitude = float(latitude)
+        longitude = float(longitude)
+    except (TypeError, ValueError):
+        raise ValueError("Latitude e longitude devem ser números válidos.")
+    if not (-90 <= latitude <= 90):
+        raise ValueError("Latitude deve estar entre -90 e 90.")
+    if not (-180 <= longitude <= 180):
+        raise ValueError("Longitude deve estar entre -180 e 180.")
+
     return {
         "name": data["name"].strip(),
         "address": data["address"].strip(),
@@ -937,6 +951,8 @@ def _validate_market_fields(data):
         "postal_code": data["postal_code"].strip(),
         "phone": data["phone"].strip(),
         "description": data["description"].strip(),
+        "latitude": latitude,
+        "longitude": longitude,
     }
 
 
@@ -1376,7 +1392,7 @@ def admin_list_markets():
             rows = connection.execute(
                 """
                 SELECT m.id, m.name, m.neighborhood, m.city, m.state,
-                       m.address, m.phone, m.created_at,
+                       m.address, m.phone, m.latitude, m.longitude, m.created_at,
                        m.is_verified, m.is_active,
                        u.email AS owner_email
                 FROM markets AS m

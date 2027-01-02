@@ -180,14 +180,15 @@ def register_market(connection, user_id, market_data):
         """
         INSERT INTO markets
           (name, address, neighborhood, city, state, postal_code, phone, description,
-           is_verified, is_active)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, FALSE, FALSE)
+           latitude, longitude, is_verified, is_active)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE, FALSE)
         RETURNING id, name, address, neighborhood, city, state, postal_code, phone,
-                  description, is_verified, is_active, created_at
+                  latitude, longitude, description, is_verified, is_active, created_at
         """,
         (market_data["name"], market_data["address"], market_data["neighborhood"],
          market_data["city"], market_data["state"], market_data.get("postal_code"),
-         market_data.get("phone"), market_data.get("description")),
+         market_data.get("phone"), market_data.get("description"),
+         market_data.get("latitude"), market_data.get("longitude")),
     ).fetchone()
 
 
