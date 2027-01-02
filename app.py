@@ -85,22 +85,23 @@ CORS(
     }},
 )
 
-# --- Geocode (Nominatim) cache e rate limiting ---
+# --- Geocode (Geoapify) cache e rate limiting ---
 GEOCODE_CACHE = {}  # chave: query string normalizada -> (timestamp, resultado)
 GEOCODE_CACHE_TTL = 60 * 60 * 24  # 24 horas
-_LAST_GEOCODE_REQUEST = 0.0  # timestamp da última requisição ao Nominatim
+_LAST_GEOCODE_REQUEST = 0.0  # timestamp da última requisição ao Geoapify
 GEOCODE_MIN_INTERVAL = 1.0  # no máximo 1 requisição por segundo
+GEOAPIFY_API_KEY = os.environ.get("GEOAPIFY_API_KEY")
 
 
-def _geocode_rate_limited(url, user_agent):
-    """Faz requisição ao Nominatim respeitando 1 req/s em todo o serviço."""
+def _geocode_rate_limited(url):
+    """Faz requisição ao Geoapify respeitando 1 req/s em todo o serviço."""
     global _LAST_GEOCODE_REQUEST
     agora = time.monotonic()
     espera = GEOCODE_MIN_INTERVAL - (agora - _LAST_GEOCODE_REQUEST)
     if espera > 0:
         time.sleep(espera)
     _LAST_GEOCODE_REQUEST = time.monotonic()
-    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=15) as resp:
         return resp.read().decode("utf-8")
 
@@ -1511,7 +1512,10 @@ def offer_to_json(row):
 
 @app.get("/api/geocode")
 def geocode():
-    """Consulta o Nominatim por endereço e retorna até 5 opções com lat/lng."""
+    """Consulta o Geoapify por endereço e retorna até 5 opções com lat/lng."""
+    if not GEOAPIFY_API_KEY:
+        return jsonify(error="O serviço de endereços não está configurado no servidor."), 503
+
     street = (request.args.get("street") or "").strip()
     city = (request.args.get("city") or "").strip()
     state = (request.args.get("state") or "").strip()
@@ -1520,51 +1524,43 @@ def geocode():
     if not street and not city and not state and not postalcode:
         return jsonify(error="Informe ao menos um campo de endereço para buscar."), 400
 
-    # Monta a query para o Nominatim. Tenta primeiro com CEP, depois sem.
-    tentativas = []
-    if street or city or state or postalcode:
-        tentativas.append({
-            "street": street,
-            "city": city,
-            "state": state,
-            "postalcode": postalcode,
-            "countrycodes": "br",
-        })
-    if street or city or state:
-        tentativas.append({
-            "street": street,
-            "city": city,
-            "state": state,
-            "countrycodes": "br",
-        })
+    # Monta o texto de busca para o Geoapify.
+    partes = [p for p in [street, city, state, postalcode] if p]
+    texto_busca = ", ".join(partes)
 
-    resultados = []
-    erro_ultimo = None
-    for params in tentativas:
-        try:
-            query = urllib.parse.urlencode(params)
-            url = f"https://nominatim.openstreetmap.org/search?{query}&format=json&limit=5"
-            texto = _geocode_rate_limited(url, "PoupeFruti/1.0 (https://poupefruti.vercel.app)")
-            dados = json.loads(texto)
-            if isinstance(dados, list) and dados:
-                resultados = dados
-                break
-        except Exception as e:  # noqa: BLE001
-            erro_ultimo = str(e)
-            continue
+    # Monta a query para o Geoapify, limitada ao Brasil.
+    params = {
+        "text": texto_busca,
+        "apiKey": GEOAPIFY_API_KEY,
+        "limit": 5,
+        "filter": "countrycode:br",
+        "lang": "pt-BR",
+    }
+    query = urllib.parse.urlencode(params)
+    url = f"https://api.geoapify.com/v1/geocode/search?{query}"
 
-    if not resultados:
-        if erro_ultimo:
-            return jsonify(error="Não foi possível consultar o serviço de endereços. Tente novamente mais tarde."), 502
+    try:
+        texto = _geocode_rate_limited(url)
+        dados = json.loads(texto)
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="Não foi possível consultar o serviço de endereços. Tente novamente mais tarde."), 502
+
+    features = dados.get("features", []) if isinstance(dados, dict) else []
+    if not features:
         return jsonify(error="Não encontramos endereços para essa busca. Tente ajustar rua, bairro, cidade ou CEP."), 404
 
     opcoes = []
-    for item in resultados[:5]:
+    for item in features[:5]:
+        props = item.get("properties", {}) or {}
+        lat = props.get("lat")
+        lng = props.get("lon")
+        if lat is None or lng is None:
+            continue
         opcoes.append({
-            "lat": float(item["lat"]),
-            "lng": float(item["lon"]),
-            "endereco": item.get("display_name", ""),
-            "tipo": item.get("type", ""),
+            "lat": float(lat),
+            "lng": float(lng),
+            "endereco": props.get("formatted", ""),
+            "tipo": props.get("categories", [""])[0] if props.get("categories") else "",
         })
 
     return jsonify(opcoes=opcoes)
